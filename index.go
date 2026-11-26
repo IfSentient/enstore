@@ -80,6 +80,9 @@ type Index struct {
 	// block name to its stripe and position.
 	stripes     []Stripe
 	blockStripe map[string]stripeRef
+	// coders caches erasure coders per (K,M); unexported, so never
+	// serialised.
+	coders map[[2]int]*erasureCoder
 }
 
 // indexCopyName is the file name of index copy i: the base name for i==0,
