@@ -61,41 +61,36 @@ type Index struct {
 	fileMap         map[string]*FileMetadata
 	blockAllocation map[string][]BlockLocation
 	config          *Config
+	// generation is the number of the newest index frame: bumped by Save,
+	// restored from the copy chosen by LoadIndex.
+	generation uint64
+	// goodRaw holds the framed bytes of the newest valid copy, from LoadIndex
+	// or the last Save; nil if none. It must never be mutated.
+	goodRaw []byte
+	// legacyIndex marks an index loaded from an old-style single-file index.
+	legacyIndex bool
 }
 
-// LoadIndex will attempt to load an existing index file and decrypt its store. If no file exists,
-// it will create a new one with the supplied key.
-func LoadIndex(reader IndexReader, crypter Crypter, cfg *Config) (*Index, error) {
-	// A nil cfg means the default configuration.
-	if cfg == nil {
-		cfg = NewDefaultConfig()
+// indexCopyName is the file name of index copy i: the base name for i==0,
+// base+".N" otherwise.
+func indexCopyName(base string, i int) string {
+	if i == 0 {
+		return base
 	}
-	if !reader.Exists(cfg.IndexFile) {
-		return NewIndex(cfg), nil
-	}
+	return fmt.Sprintf("%s.%d", base, i)
+}
 
-	var tempIndex indexJson
-	data, err := reader.Read(cfg.IndexFile)
-	if err != nil {
-		return nil, err
-	}
-	decrypted, err := crypter.Decrypt(data)
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(decrypted, &tempIndex); err != nil {
-		return nil, err
-	}
+// indexFromJSON builds an Index from decoded index JSON, rebuilding the
+// derived maps.
+func indexFromJSON(temp *indexJson, cfg *Config) *Index {
 	// A legacy index may carry "Blocks": null; nextBlock writes to this map.
-	if tempIndex.Blocks == nil {
-		tempIndex.Blocks = make(map[string]BlockMetadata)
+	if temp.Blocks == nil {
+		temp.Blocks = make(map[string]BlockMetadata)
 	}
-
-	// Initialize the index with the values loaded from JSON
 	index := Index{
-		files:           tempIndex.Files,
-		blocks:          tempIndex.Blocks,
-		startBlock:      tempIndex.StartBlock,
+		files:           temp.Files,
+		blocks:          temp.Blocks,
+		startBlock:      temp.StartBlock,
 		fileMap:         make(map[string]*FileMetadata),
 		blockAllocation: make(map[string][]BlockLocation),
 		config:          cfg,
@@ -116,10 +111,99 @@ func LoadIndex(reader IndexReader, crypter Crypter, cfg *Config) (*Index, error)
 			index.blockAllocation[loc.Block] = locations
 		}
 	}
-
 	index.rebuildFileMap()
+	return &index
+}
 
-	return &index, nil
+// LoadIndex loads the newest valid index copy, falling back to an old-style
+// single-file index. A name whose Exists is false or whose read fails counts
+// as missing; if nothing exists it returns an empty index, as before.
+func LoadIndex(reader IndexReader, crypter Crypter, cfg *Config) (*Index, error) {
+	// A nil cfg means the default configuration.
+	if cfg == nil {
+		cfg = NewDefaultConfig()
+	}
+
+	// Probe set: copies 0..indexCopies()-1 always, then further names while
+	// they exist, so copies left by a higher earlier IndexCopies are found.
+	// Each probed name is missing, invalid (unframeIndex fails) or valid(gen);
+	// the valid copy with the highest generation wins (ties: lowest i).
+	anyExists := false
+	otherExists := false  // some probed i>=1 name exists and reads
+	var primaryRaw []byte // raw bytes of a readable i==0, for the legacy path
+	var bestRaw []byte
+	var bestGen uint64
+	for i := 0; ; i++ {
+		name := indexCopyName(cfg.IndexFile, i)
+		if i >= cfg.indexCopies() && !reader.Exists(name) {
+			break
+		}
+		raw, err := reader.Read(name)
+		if err != nil {
+			continue // a read failure counts as missing
+		}
+		anyExists = true
+		if i == 0 {
+			primaryRaw = raw
+		} else {
+			otherExists = true
+		}
+		gen, _, err := unframeIndex(raw)
+		if err != nil {
+			continue // invalid frame
+		}
+		if bestRaw == nil || gen > bestGen {
+			bestRaw, bestGen = raw, gen
+		}
+	}
+
+	// Rule 1: nothing existed, so start an empty store.
+	if !anyExists {
+		return NewIndex(cfg), nil
+	}
+
+	// Rule 2: a framed copy exists; load the newest. A parse failure here
+	// (e.g. wrong key) is returned as is; other copies are not tried.
+	if bestRaw != nil {
+		_, body, err := unframeIndex(bestRaw)
+		if err != nil {
+			return nil, err // unreachable: bestRaw framed cleanly above
+		}
+		// Decrypt a copy: the body aliases bestRaw (which becomes goodRaw)
+		// and AESCrypter.Decrypt decrypts in place (crypt.go:75).
+		decrypted, err := crypter.Decrypt(append([]byte(nil), body...))
+		if err != nil {
+			return nil, err
+		}
+		var tempIndex indexJson
+		if err := json.Unmarshal(decrypted, &tempIndex); err != nil {
+			return nil, err
+		}
+		index := indexFromJSON(&tempIndex, cfg)
+		index.generation = bestGen
+		index.goodRaw = bestRaw
+		return index, nil
+	}
+
+	// Rule 3: legacy single-file index — a readable primary without index
+	// frame magic and no index.N copy anywhere. A failure here cannot tell a
+	// wrong key from damage (AES-CFB, crypt.go:75), so it wraps ErrCorrupt.
+	if primaryRaw != nil && !otherExists && !hasMagic(primaryRaw, MagicIndex) {
+		decrypted, err := crypter.Decrypt(primaryRaw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: wrong key or damaged index: %v", ErrCorrupt, err)
+		}
+		var tempIndex indexJson
+		if err := json.Unmarshal(decrypted, &tempIndex); err != nil {
+			return nil, fmt.Errorf("%w: wrong key or damaged index: %v", ErrCorrupt, err)
+		}
+		index := indexFromJSON(&tempIndex, cfg)
+		index.legacyIndex = true // generation 0, goodRaw nil
+		return index, nil
+	}
+
+	// Rule 4: copies exist but none is usable. Never an empty index here.
+	return nil, fmt.Errorf("%w: no usable index copy", ErrCorrupt)
 }
 
 // rebuildFileMap re-points fileMap at the current files slice; any append or
@@ -147,8 +231,13 @@ func NewIndex(cfg *Config) *Index {
 	}
 }
 
-// Save will save the index encrypted with the supplied key, using the IndexWriter to write the file
+// Save writes the index as a generation-numbered frame to every configured
+// index copy, attempting all of them. If none succeeds, generation and
+// goodRaw are restored and the joined write error is returned; if only some
+// succeed, the index is saved but the error wraps ErrIndexDegraded.
 func (ix *Index) Save(writer IndexWriter, crypter Crypter) error {
+	ix.generation++
+
 	jsonIndex := indexJson{
 		Files:      ix.files,
 		Blocks:     ix.blocks,
@@ -157,14 +246,40 @@ func (ix *Index) Save(writer IndexWriter, crypter Crypter) error {
 
 	jsonBytes, err := json.Marshal(jsonIndex)
 	if err != nil {
+		ix.generation--
 		return err
 	}
 	data, err := crypter.Encrypt(jsonBytes)
 	if err != nil {
+		ix.generation--
 		return err
 	}
+	framed := frameIndex(ix.generation, data)
 
-	return writer.Write(ix.config.IndexFile, data)
+	var errs []error
+	ok := 0
+	copies := ix.config.indexCopies()
+	for i := 0; i < copies; i++ {
+		name := indexCopyName(ix.config.IndexFile, i)
+		if err := writer.Write(name, framed); err != nil {
+			errs = append(errs, fmt.Errorf("write %s: %w", name, err))
+		} else {
+			ok++
+		}
+	}
+	switch {
+	case ok == 0:
+		// Nothing reached storage: older copies still match the old state.
+		ix.generation--
+		return errors.Join(errs...)
+	case ok < copies:
+		// The new index IS on storage, just in fewer copies than configured.
+		ix.goodRaw = framed
+		return fmt.Errorf("%w: %w", ErrIndexDegraded, errors.Join(errs...))
+	default:
+		ix.goodRaw = framed
+		return nil
+	}
 }
 
 // ListFiles returns a slice of all the files in the index.
