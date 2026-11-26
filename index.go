@@ -50,6 +50,10 @@ type indexJson struct {
 	Files      []FileMetadata
 	Blocks     map[string]BlockMetadata
 	StartBlock string
+	// Format is the storage format; absent in old JSON ⇒ formatLegacy (0),
+	// and Stripes is nil.
+	Format  int
+	Stripes []Stripe
 }
 
 // Index keeps track of all files and blocks and where all files exist across each block.
@@ -69,6 +73,13 @@ type Index struct {
 	goodRaw []byte
 	// legacyIndex marks an index loaded from an old-style single-file index.
 	legacyIndex bool
+	// format is formatLegacy or formatRedundant; a loaded index keeps the
+	// format it was stored with.
+	format int
+	// stripes is the append-only stripe list; blockStripe maps each data
+	// block name to its stripe and position.
+	stripes     []Stripe
+	blockStripe map[string]stripeRef
 }
 
 // indexCopyName is the file name of index copy i: the base name for i==0,
@@ -94,6 +105,9 @@ func indexFromJSON(temp *indexJson, cfg *Config) *Index {
 		fileMap:         make(map[string]*FileMetadata),
 		blockAllocation: make(map[string][]BlockLocation),
 		config:          cfg,
+		format:          temp.Format,
+		stripes:         temp.Stripes,
+		blockStripe:     make(map[string]stripeRef),
 	}
 
 	// Build out the block allocation and file maps from the loaded data
@@ -112,6 +126,7 @@ func indexFromJSON(temp *indexJson, cfg *Config) *Index {
 		}
 	}
 	index.rebuildFileMap()
+	index.rebuildStripeMap()
 	return &index
 }
 
@@ -228,6 +243,8 @@ func NewIndex(cfg *Config) *Index {
 		fileMap:         make(map[string]*FileMetadata),
 		blockAllocation: make(map[string][]BlockLocation),
 		config:          cfg,
+		format:          formatRedundant,
+		blockStripe:     make(map[string]stripeRef),
 	}
 }
 
@@ -242,6 +259,8 @@ func (ix *Index) Save(writer IndexWriter, crypter Crypter) error {
 		Files:      ix.files,
 		Blocks:     ix.blocks,
 		StartBlock: ix.startBlock,
+		Format:     ix.format,
+		Stripes:    ix.stripes,
 	}
 
 	jsonBytes, err := json.Marshal(jsonIndex)
@@ -528,6 +547,9 @@ func (ix *Index) nextBlock(curBlock string) (*BlockMetadata, bool) {
 			Next:     "",
 		}
 		ix.blocks[newBlock.Filename] = newBlock
+		if ix.format == formatRedundant && ix.config.ParityShards > 0 {
+			ix.assignStripe(newBlock.Filename, newBlock.Size)
+		}
 		return &newBlock, true
 	}
 	curBlockMeta := ix.blocks[curBlock]
@@ -544,5 +566,8 @@ func (ix *Index) nextBlock(curBlock string) (*BlockMetadata, bool) {
 		Next:     "",
 	}
 	ix.blocks[newBlock.Filename] = newBlock
+	if ix.format == formatRedundant && ix.config.ParityShards > 0 {
+		ix.assignStripe(newBlock.Filename, newBlock.Size)
+	}
 	return &newBlock, true
 }
