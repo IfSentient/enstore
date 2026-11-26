@@ -66,6 +66,10 @@ type Index struct {
 // LoadIndex will attempt to load an existing index file and decrypt its store. If no file exists,
 // it will create a new one with the supplied key.
 func LoadIndex(reader IndexReader, crypter Crypter, cfg *Config) (*Index, error) {
+	// A nil cfg means the default configuration.
+	if cfg == nil {
+		cfg = NewDefaultConfig()
+	}
 	if !reader.Exists(cfg.IndexFile) {
 		return NewIndex(cfg), nil
 	}
@@ -82,6 +86,10 @@ func LoadIndex(reader IndexReader, crypter Crypter, cfg *Config) (*Index, error)
 	if err := json.Unmarshal(decrypted, &tempIndex); err != nil {
 		return nil, err
 	}
+	// A legacy index may carry "Blocks": null; nextBlock writes to this map.
+	if tempIndex.Blocks == nil {
+		tempIndex.Blocks = make(map[string]BlockMetadata)
+	}
 
 	// Initialize the index with the values loaded from JSON
 	index := Index{
@@ -96,7 +104,6 @@ func LoadIndex(reader IndexReader, crypter Crypter, cfg *Config) (*Index, error)
 	// Build out the block allocation and file maps from the loaded data
 	for i := 0; i < len(index.files); i++ {
 		file := index.files[i]
-		index.fileMap[file.Filename] = &index.files[i]
 		for _, loc := range file.Blocks {
 			locations, ok := index.blockAllocation[loc.Block]
 			if !ok {
@@ -110,11 +117,26 @@ func LoadIndex(reader IndexReader, crypter Crypter, cfg *Config) (*Index, error)
 		}
 	}
 
+	index.rebuildFileMap()
+
 	return &index, nil
+}
+
+// rebuildFileMap re-points fileMap at the current files slice; any append or
+// re-slice of files invalidates the stored pointers.
+func (ix *Index) rebuildFileMap() {
+	ix.fileMap = make(map[string]*FileMetadata, len(ix.files))
+	for i := range ix.files {
+		ix.fileMap[ix.files[i].Filename] = &ix.files[i]
+	}
 }
 
 // NewIndex returns an empty index
 func NewIndex(cfg *Config) *Index {
+	// A nil cfg means the default configuration.
+	if cfg == nil {
+		cfg = NewDefaultConfig()
+	}
 	return &Index{
 		files:           make([]FileMetadata, 0),
 		blocks:          make(map[string]BlockMetadata),
@@ -192,7 +214,7 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 		locs, spaceFound := ix.findSpaceInBlock(block, int(remainingSize))
 		remainingSize -= int64(spaceFound)
 		blockLocations = append(blockLocations, locs...)
-		ix.addBlockAllocations(block.Filename, blockLocations)
+		ix.addBlockAllocations(block.Filename, locs)
 
 		if remainingSize > 0 {
 			var isNew bool
@@ -239,6 +261,7 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 		Size:     file.Size(),
 		Blocks:   blockLocations,
 	})
+	ix.rebuildFileMap()
 
 	return nil
 }
@@ -269,14 +292,10 @@ func (ix *Index) findSpaceInBlock(block *BlockMetadata, space int) ([]BlockLocat
 			EndByte:   writeLength,
 		}
 		blockLocations = append(blockLocations, allocation)
-		newAllocation := make([]BlockLocation, 0)
-		newAllocation = append(newAllocation, allocation)
-		ix.blockAllocation[block.Filename] = newAllocation
 	} else {
 		// Otherwise, look for gaps in the allocations of at least CHUNKSIZE,
 		// and create allocations for bits of the file there
 		last := int64(0)
-		newAllocations := allocations
 		for _, allocation := range allocations {
 			if allocation.StartByte-last >= int64(ix.config.ChunkSize) {
 				// We can add a chunk
@@ -293,7 +312,6 @@ func (ix *Index) findSpaceInBlock(block *BlockMetadata, space int) ([]BlockLocat
 					EndByte:   last + chunkSize,
 				}
 				blockLocations = append(blockLocations, newAllocation)
-				newAllocations = append(newAllocations, newAllocation)
 				remainingSize -= chunkSize
 			}
 			last = allocation.EndByte
@@ -320,7 +338,6 @@ func (ix *Index) findSpaceInBlock(block *BlockMetadata, space int) ([]BlockLocat
 				EndByte:   last + chunkSize,
 			}
 			blockLocations = append(blockLocations, newAllocation)
-			newAllocations = append(newAllocations, newAllocation)
 			remainingSize -= chunkSize
 		}
 	}
@@ -336,14 +353,16 @@ func (ix *Index) DeleteFile(filename string, reader BlockReader, writer BlockWri
 
 	var block *Block
 	var err error
-	if zeroOut {
+	// A zero-size file has no locations, so there is nothing to read or zero.
+	zeroBlocks := zeroOut && len(fileMeta.Blocks) > 0
+	if zeroBlocks {
 		block, err = ReadBlock(fileMeta.Blocks[0].Block, crypter, reader)
 		if err != nil {
 			return err
 		}
 	}
 	for _, allocation := range fileMeta.Blocks {
-		if zeroOut {
+		if zeroBlocks {
 			if block.Filename != allocation.Block {
 				err = WriteBlock(block, crypter, writer)
 				if err != nil {
@@ -367,7 +386,7 @@ func (ix *Index) DeleteFile(filename string, reader BlockReader, writer BlockWri
 			}
 		}
 	}
-	if zeroOut {
+	if zeroBlocks {
 		err = WriteBlock(block, crypter, writer)
 		if err != nil {
 			return err
@@ -381,6 +400,7 @@ func (ix *Index) DeleteFile(filename string, reader BlockReader, writer BlockWri
 			break
 		}
 	}
+	ix.rebuildFileMap()
 
 	return nil
 }
