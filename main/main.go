@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"io/ioutil"
 	"os"
 	"sort"
+	"strings"
 
 	"github.com/IfSentient/enstore"
 )
@@ -28,38 +30,62 @@ func (f *fileWrapper) Size() int64 {
 	return f.size
 }
 
+// Name is the name stored in the index: exactly the string -add-file was given,
+// directory prefix included. -get-file and -delete-file look files up by that
+// same string, so they have to be given it unchanged.
 func (f *fileWrapper) Name() string {
 	return f.name
 }
 
-func main() {
-	keyArg := flag.String("key", "", "key")
-	keyFileArg := flag.String("keyfile", "", "key file")
-	addFileArg := flag.String("add-file", "", "file to add")
-	getFileArg := flag.String("get-file", "", "filename to retrieve")
-	delFileArg := flag.String("delete-file", "", "filemame to delete")
-	configFileArg := flag.String("config", "", "config file path")
-	outputArg := flag.String("o", "", "output file")
+type cliConfig struct {
+	KeyFile  string
+	StoreDir string
+}
 
-	flag.Parse()
+// run is the whole CLI: it writes to stdout and stderr and returns the exit code
+// main() exits with. Every expected failure - bad flag, unreadable config, no
+// key, missing file, a store that cannot be read or written, an index that
+// cannot be found while blocks are there - is one line on stderr and exit 1.
+func run(args []string, stdout, stderr io.Writer) int {
+	// ContinueOnError, so a bad flag (or -h) prints its message on stderr and
+	// comes back as an error instead of exiting the process out from under us.
+	fs := flag.NewFlagSet("enstore", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	keyArg := fs.String("key", "", "key")
+	keyFileArg := fs.String("keyfile", "", "key file")
+	addFileArg := fs.String("add-file", "", "file to add")
+	getFileArg := fs.String("get-file", "", "filename to retrieve")
+	delFileArg := fs.String("delete-file", "", "filemame to delete")
+	configFileArg := fs.String("config", "", "config file path")
+	outputArg := fs.String("o", "", "output file")
+	if err := fs.Parse(args); err != nil {
+		return 1 // its usage text is already on stderr
+	}
+
+	// fail is how every expected error leaves: a line on stderr, exit 1.
+	fail := func(err error) int {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
 
 	var cfg *enstore.Config
-	var keyFile string
-	var storeDir string
+	var keyFile, storeDir string
 	if *configFileArg != "" {
 		var err error
 		cfg, keyFile, storeDir, err = loadConfig(*configFileArg)
 		if err != nil {
-			panic(err)
+			return fail(err)
 		}
+	} else if _, err := os.Stat(enstore.ConfigfilePath); os.IsNotExist(err) {
+		// No config file at all: plain defaults, so the store is the working
+		// directory and the index is the default name.
+		cfg = enstore.NewDefaultConfig()
 	} else {
-		// Look in default config file location, "config.json"
-		if _, err := os.Stat(enstore.ConfigfilePath); !os.IsNotExist(err) {
-			var err error
-			cfg, keyFile, storeDir, err = loadConfig(enstore.ConfigfilePath)
-			if err != nil {
-				panic(err)
-			}
+		// Look in the default config file location, "config.json"
+		var err error
+		cfg, keyFile, storeDir, err = loadConfig(enstore.ConfigfilePath)
+		if err != nil {
+			return fail(err)
 		}
 	}
 
@@ -74,20 +100,26 @@ func main() {
 		var err error
 		initialKey, err = ioutil.ReadFile(keyFile)
 		if err != nil {
-			panic(err)
+			return fail(fmt.Errorf("error reading key file: %w", err))
 		}
 	} else {
-		panic("either -key or -keyfile is required or KeyFile must be specified in the config")
+		return fail(fmt.Errorf("either -key or -keyfile is required or KeyFile must be specified in the config"))
 	}
 
-	hasher := md5.New()
-	hasher.Write([]byte(initialKey))
-	key := hasher.Sum(nil)
-
-	// Make the AES crypter from the key
-	crypter, err := enstore.NewAESCrypter(key)
+	// The key is the md5 of the key bytes, so any non-empty -key string makes a
+	// valid AES-128 key.
+	sum := md5.Sum(initialKey)
+	crypter, err := enstore.NewAESCrypter(sum[:])
 	if err != nil {
-		panic(err)
+		return fail(err)
+	}
+
+	// A store of blocks whose index copies are all gone would otherwise look
+	// like an empty store, report no files, and then be written into - leaving
+	// blocks nothing can find. The library cannot see the directory, so this
+	// check belongs to the CLI.
+	if code := guardOrphanStore(storeDir, cfg.IndexFile, stderr, fail); code != 0 {
+		return code
 	}
 
 	// File I/O
@@ -98,80 +130,122 @@ func main() {
 	// Index
 	index, err := enstore.LoadIndex(&blockInterfacer, crypter, cfg)
 	if err != nil {
-		panic(err)
+		return fail(err)
 	}
 
 	if *addFileArg != "" {
 		finfo, err := os.Stat(*addFileArg)
 		if err != nil {
-			panic(err)
+			return fail(err)
 		}
 		file, err := os.OpenFile(*addFileArg, os.O_RDONLY, 0644)
 		if err != nil {
-			panic(err)
+			return fail(err)
 		}
 		defer file.Close()
 
-		err = index.AddFile(&fileWrapper{file, finfo.Size(), *addFileArg}, &blockInterfacer, &blockInterfacer, crypter)
-		if err != nil {
-			panic(err)
+		if err := index.AddFile(&fileWrapper{file, finfo.Size(), *addFileArg}, &blockInterfacer, &blockInterfacer, crypter); err != nil {
+			return fail(err)
 		}
-
-		err = index.Save(&blockInterfacer, crypter)
-		if err != nil {
-			panic(err)
+		// Nothing counts as stored until the index is on storage.
+		if err := index.Save(&blockInterfacer, crypter); err != nil {
+			return fail(err)
 		}
-		return
+		return 0
 	}
 
 	if *getFileArg != "" {
-		var writer io.Writer
 		if *outputArg != "" {
+			// O_WRONLY|O_CREATE without O_TRUNC, kept deliberately: writing a
+			// shorter file leaves the tail of whatever was there before.
 			file, err := os.OpenFile(*outputArg, os.O_WRONLY|os.O_CREATE, 0644)
 			if err != nil {
-				panic(err)
+				return fail(err)
 			}
 			defer file.Close()
-			writer = file
-		} else {
-			buffer := &bytes.Buffer{}
-			defer fmt.Println(buffer.Bytes())
-			writer = buffer
+			if err := index.GetFile(*getFileArg, file, &blockInterfacer, crypter); err != nil {
+				return fail(err)
+			}
+			return 0
 		}
-
-		err := index.GetFile(*getFileArg, writer, &blockInterfacer, crypter)
-		if err != nil {
-			panic(err)
+		// Without -o the bytes go to stdout as a decimal list, once and only
+		// when the file was read. The old code deferred
+		// fmt.Println(buffer.Bytes()), which printed the empty list the buffer
+		// held at that moment - for every get, found or not.
+		buffer := &bytes.Buffer{}
+		if err := index.GetFile(*getFileArg, buffer, &blockInterfacer, crypter); err != nil {
+			return fail(err)
 		}
-		return
+		fmt.Fprintln(stdout, buffer.Bytes())
+		return 0
 	}
 
 	if *delFileArg != "" {
-		err := index.DeleteFile(*delFileArg, &blockInterfacer, &blockInterfacer, crypter, true)
-		if err != nil {
-			panic(err)
+		if err := index.DeleteFile(*delFileArg, &blockInterfacer, &blockInterfacer, crypter, true); err != nil {
+			return fail(err)
 		}
-		err = index.Save(&blockInterfacer, crypter)
-		if err != nil {
-			panic(err)
+		if err := index.Save(&blockInterfacer, crypter); err != nil {
+			return fail(err)
 		}
-		return
+		return 0
 	}
 
-	fmt.Println("Files:")
+	fmt.Fprintln(stdout, "Files:")
 	files := index.ListFiles()
 	sort.Slice(files, func(i, j int) bool {
 		return files[i].Filename < files[j].Filename
 	})
 	for _, file := range files {
-		fmt.Println("\t" + file.Filename)
+		fmt.Fprintln(stdout, "\t"+file.Filename)
 	}
 
+	return 0
 }
 
-type cliConfig struct {
-	KeyFile  string
-	StoreDir string
+// guardOrphanStore returns 1, after printing on stderr, when the store holds
+// block files but no index file of any kind; 0 means carry on. A store directory
+// that does not exist yet is simply empty, but any other failure to list it is
+// an error: the store cannot be judged safe to write to.
+func guardOrphanStore(storeDir, indexFile string, stderr io.Writer, fail func(error) int) int {
+	if indexFile == "" {
+		indexFile = enstore.DefaultIndexfile
+	}
+	dir := storeDir
+	if dir == "" {
+		dir = "."
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		return fail(err)
+	}
+	blocks, indexes := 0, 0
+	for _, entry := range entries {
+		name := entry.Name()
+		switch {
+		case name == indexFile || strings.HasPrefix(name, indexFile+"."):
+			indexes++
+		case isBlockName(name):
+			blocks++
+		}
+	}
+	if blocks > 0 && indexes == 0 {
+		fmt.Fprintln(stderr, "enstore: index file(s) missing while block files exist in the store; restore an index copy from backup")
+		return 1
+	}
+	return 0
+}
+
+// isBlockName reports whether name is exactly 64 hex characters, the shape both
+// data block and parity shard files have.
+func isBlockName(name string) bool {
+	if len(name) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(name)
+	return err == nil
 }
 
 // LoadConfig attempts to load a JSON file at a path into a new default Config
@@ -186,10 +260,13 @@ func loadConfig(path string) (*enstore.Config, string, string, error) {
 		return nil, "", "", err
 	}
 	ccfg := &cliConfig{}
-	err = json.Unmarshal(bytes, ccfg)
-	if err != nil {
+	if err := json.Unmarshal(bytes, ccfg); err != nil {
 		return nil, "", "", err
 	}
 
 	return cfg, ccfg.KeyFile, ccfg.StoreDir, nil
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
