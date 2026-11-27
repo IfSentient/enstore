@@ -343,6 +343,95 @@ func (ix *Index) GetFile(filename string, destination io.Writer, reader BlockRea
 	return nil
 }
 
+// indexSnapshot is the state a failed AddFile goes back to (design §7a): a deep
+// copy of the four fields AddFile changes before it commits, with nothing in it
+// aliasing the live index.
+//
+// files and fileMap are deliberately absent: AddFile reaches them only after its
+// flush returned nil, so no error path has touched them. Snapshotting them
+// would mean rewriting committed file metadata on a path that must not.
+type indexSnapshot struct {
+	blocks          map[string]BlockMetadata
+	startBlock      string
+	stripes         []Stripe
+	blockAllocation map[string][]BlockLocation
+}
+
+// snapshot deep-copies the mutable index state. Stripe name slices and
+// allocation slices are copied element by element because both are grown in
+// place: assignStripe appends to a live stripe's Data, and addBlockAllocations
+// appends to a live allocation slice, either of which would clobber a snapshot
+// that only copied the slice header.
+func (ix *Index) snapshot() *indexSnapshot {
+	s := &indexSnapshot{
+		blocks:          make(map[string]BlockMetadata, len(ix.blocks)),
+		startBlock:      ix.startBlock,
+		stripes:         make([]Stripe, len(ix.stripes)),
+		blockAllocation: make(map[string][]BlockLocation, len(ix.blockAllocation)),
+	}
+	for name, meta := range ix.blocks {
+		s.blocks[name] = meta
+	}
+	for i, st := range ix.stripes {
+		st.Data = append([]string(nil), st.Data...)
+		st.Parity = append([]string(nil), st.Parity...)
+		s.stripes[i] = st
+	}
+	for name, locs := range ix.blockAllocation {
+		s.blockAllocation[name] = append([]BlockLocation(nil), locs...)
+	}
+	return s
+}
+
+// restore puts a snapshot back. It copies out of the snapshot rather than
+// assigning its containers, so the snapshot stays pristine and two restores of
+// one snapshot cannot share anything with each other or with the index.
+// blockStripe is derived from ix.stripes, so it is rebuilt here.
+func (ix *Index) restore(s *indexSnapshot) {
+	blocks := make(map[string]BlockMetadata, len(s.blocks))
+	for name, meta := range s.blocks {
+		blocks[name] = meta
+	}
+	stripes := make([]Stripe, len(s.stripes))
+	for i, st := range s.stripes {
+		st.Data = append([]string(nil), st.Data...)
+		st.Parity = append([]string(nil), st.Parity...)
+		stripes[i] = st
+	}
+	alloc := make(map[string][]BlockLocation, len(s.blockAllocation))
+	for name, locs := range s.blockAllocation {
+		alloc[name] = append([]BlockLocation(nil), locs...)
+	}
+
+	ix.blocks = blocks
+	ix.startBlock = s.startBlock
+	ix.stripes = stripes
+	ix.blockAllocation = alloc
+	ix.rebuildStripeMap()
+}
+
+// rollback undoes a failed AddFile (design §7a): the index returns to snap, then
+// every stripe whose flush was attempted gets its parity re-encoded from the
+// bytes actually on storage, so parity matches the membership the restore put
+// back. touched is taken from the blockIO before the restore, and a stripe at or
+// past len(snap.stripes) is one this call created: restore dropped it, so
+// re-syncing it would store parity for membership nothing lists.
+//
+// Re-syncing is best-effort: a failure is appended to err, keeping err's own
+// identity reachable through errors.Is.
+func (ix *Index) rollback(snap *indexSnapshot, touched []int, reader BlockReader, writer BlockWriter, err error) error {
+	ix.restore(snap)
+	for _, si := range touched {
+		if si >= len(snap.stripes) {
+			continue
+		}
+		if rerr := ix.rewriteParity(si, reader, writer); rerr != nil {
+			err = fmt.Errorf("%w (parity re-sync of stripe %d also failed: %v)", err, si, rerr)
+		}
+	}
+	return err
+}
+
 // AddFile will add a file to the index and write it to any blocks with space, creating new blocks as necessary
 func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, crypter Crypter) error {
 	// A stripe geometry that cannot be encoded must fail before the index
@@ -354,6 +443,13 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 	}
 
 	bio := ix.newBlockIO(reader, writer, crypter)
+
+	// Design §7a: the index starts changing below this line, so the state to go
+	// back to is taken here, and every error return after it goes through fail.
+	snap := ix.snapshot()
+	fail := func(err error) error {
+		return ix.rollback(snap, bio.touchedStripes(), reader, writer, err)
+	}
 
 	blockLocations := make([]BlockLocation, 0)
 	newBlocks := make(map[string]bool, 0)
@@ -395,7 +491,7 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 		if loc.Block != curName {
 			if cur != nil {
 				if err := bio.writeBlock(cur); err != nil {
-					return err
+					return fail(err)
 				}
 			}
 			var err error
@@ -405,7 +501,7 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 				cur, err = bio.readBlock(loc.Block)
 			}
 			if err != nil {
-				return err
+				return fail(err)
 			}
 			curName = loc.Block
 		}
@@ -413,18 +509,18 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 		buf := make([]byte, loc.EndByte-loc.StartByte)
 		n, err := file.Read(buf)
 		if err != nil {
-			return err
+			return fail(err)
 		}
 		if n != len(buf) {
-			return fmt.Errorf("expected to read %d bytes from file, only read %d bytes", len(buf), n)
+			return fail(fmt.Errorf("expected to read %d bytes from file, only read %d bytes", len(buf), n))
 		}
 		if _, err = cur.Update(int(loc.StartByte), buf); err != nil {
-			return err
+			return fail(err)
 		}
 	}
 	if cur != nil {
 		if err := bio.writeBlock(cur); err != nil {
-			return err
+			return fail(err)
 		}
 	}
 
@@ -443,17 +539,17 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 		}
 		block, err := NewBlock(name, ix.blocks[name].Size)
 		if err != nil {
-			return err
+			return fail(err)
 		}
 		if err := bio.writeBlock(block); err != nil {
-			return err
+			return fail(err)
 		}
 	}
 
 	// The stripe's data and parity go to storage before the index lists the
 	// file (design I3: errors return without a flush).
 	if err := bio.flush(); err != nil {
-		return err
+		return fail(err)
 	}
 
 	ix.files = append(ix.files, FileMetadata{

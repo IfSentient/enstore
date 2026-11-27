@@ -407,19 +407,21 @@ func TestWireAddErrorLeavesStripeUnflushed(t *testing.T) {
 
 		// flush writes the stripe's data blocks and then its parity: exactly
 		// the writes before the failing one landed, so the parity name is
-		// never left claiming to cover data that is not there.
-		require.Len(t, ix.stripes, 1)
-		order := append(append([]string(nil), ix.stripes[0].Data...), ix.stripes[0].Parity...)
-		require.Len(t, order, 3)
+		// never left claiming to cover data that is not there. The layout is
+		// read from the write log, not the index: §7a rolled the add back, so
+		// the index no longer has the stripe the call was building.
 		// The spy counts attempts, so the failing one is in the count too.
 		assert.Equal(t, n, len(copyCounts(store.writes)), "write attempts, the failing one last")
-		for i, name := range order {
+		require.Len(t, store.order, n, "write attempts, the failing one last")
+		for i, name := range store.order {
 			if i < n-1 {
 				assert.Contains(t, store.files, name, "%s written before the failure", name)
+				assertFramed(t, store, MagicData, name)
 			} else {
 				assert.NotContains(t, store.files, name, "%s not written when write %d fails", name, n)
 			}
 		}
+		assert.Empty(t, ix.stripes, "the add rolled back (§7a)")
 	}
 
 	// An existing store keeps working: a failed add does not disturb earlier
@@ -799,10 +801,13 @@ func TestWireWriteErrorsPropagate(t *testing.T) {
 		err := ix.AddFile(newTestFile("second", wireData(50)), store, store, c)
 		require.Error(t, err)
 		assert.NotContains(t, namesOf(ix), "second", "the file is not listed")
-		assert.Equal(t, map[string]int{b1: 1}, countDiff(writes, store.writes),
-			"the flush attempted the dirty data block and nothing else")
+		// The flush attempted the dirty data block and nothing else; the §7a
+		// rollback then re-synced parity, which is the p0 write.
+		assert.Equal(t, map[string]int{b1: 1, p0: 1}, countDiff(writes, store.writes),
+			"the dead data write, then the parity re-sync")
 		assert.Equal(t, before[b1], store.files[b1], "b1's bytes did not change")
-		assert.Equal(t, before[p0], store.files[p0], "parity is not touched")
+		assert.Equal(t, before[p0], store.files[p0],
+			"parity is rewritten over unchanged data, so it says the same thing")
 		assert.Equal(t, first, wireGet(t, ix, store, c, "first"), "the earlier file still reads")
 	})
 

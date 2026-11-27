@@ -2,8 +2,18 @@ package enstore
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
+)
+
+// Fault errors, so a test can say which failure it injected with errors.Is
+// instead of matching text. The rendered messages are unchanged.
+var (
+	// ErrSimulatedFailNth is the one-shot fault of failNth.
+	ErrSimulatedFailNth = errors.New("transient simulated failure")
+	// ErrSimulatedDead is the permanent fault of failAfter.
+	ErrSimulatedDead = errors.New("store is dead")
 )
 
 // memStore is an in-memory BlockReader/BlockWriter/IndexReader for tests.
@@ -49,12 +59,12 @@ func (m *memStore) Write(name string, b []byte) error {
 		m.failNthLeft--
 		if m.failNthLeft == 0 {
 			m.failNthLeft = -1
-			return fmt.Errorf("write %s: transient simulated failure", name)
+			return fmt.Errorf("write %s: %w", name, ErrSimulatedFailNth)
 		}
 	}
 	if m.failAfterLeft >= 0 {
 		if m.failAfterLeft == 0 {
-			return fmt.Errorf("write %s: store is dead", name)
+			return fmt.Errorf("write %s: %w", name, ErrSimulatedDead)
 		}
 		m.failAfterLeft--
 	}

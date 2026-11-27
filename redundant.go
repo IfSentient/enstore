@@ -315,6 +315,61 @@ func (b *blockIO) loadStripe(si int) error {
 	return nil
 }
 
+// rewriteParity re-encodes stripe si's parity from the data bodies on storage
+// and writes all M parity frames (design §7a, after a failed AddFile). It writes
+// parity and nothing else, and it never deletes: data blocks and parity names
+// the failed call created stay on storage, unreferenced.
+//
+// Membership is whatever ix.stripes[si] lists, so it is called on the restored
+// index: positions past the end of Data are zero shards, exactly as in flush,
+// and the stripe's own K/M decide the code. The open stripe is not consulted --
+// it can still hold bytes of a file that was never committed.
+//
+// A data shard that is missing, corrupt or of the wrong length stops it: parity
+// encoded over the zero standing in for real bytes would destroy the only way
+// back to the shards that survived, so it reports ErrUnrecoverable and writes
+// nothing. A parity shard in no particular state is a reason to write rather
+// than to stop, so parity shards are never read.
+func (ix *Index) rewriteParity(si int, reader BlockReader, writer BlockWriter) error {
+	if si < 0 || si >= len(ix.stripes) {
+		return nil // nothing this call could have made stale
+	}
+	st := &ix.stripes[si]
+	if st.M == 0 || len(st.Parity) == 0 {
+		return nil // no parity configured: the restore alone is the rollback
+	}
+	if st.ShardLen == 0 {
+		return nil // no data write ever set a shard length, so nothing is stored
+	}
+
+	shards, errs := ix.readStripeShards(si, reader, nil)
+	for i := 0; i < st.K && i < len(shards); i++ {
+		if shards[i] != nil {
+			continue
+		}
+		if i < len(errs) && errs[i] != nil {
+			return fmt.Errorf("enstore: parity re-sync stripe %d: shard %d: %w: %v", si, i, ErrUnrecoverable, errs[i])
+		}
+		return fmt.Errorf("enstore: parity re-sync stripe %d: shard %d: %w", si, i, ErrUnrecoverable)
+	}
+
+	coder, err := ix.coder(st.K, st.M)
+	if err != nil {
+		return err
+	}
+	// Encode before writing, like flush: a bad geometry costs no partial write.
+	parity, err := coder.Encode(shards[:st.K])
+	if err != nil {
+		return err
+	}
+	for j := 0; j < st.M && j < len(st.Parity) && j < len(parity); j++ {
+		if err := writer.Write(st.Parity[j], frame(MagicParity, parity[j])); err != nil {
+			return fmt.Errorf("enstore: parity re-sync stripe %d parity %d (%s): %w", si, j, st.Parity[j], err)
+		}
+	}
+	return nil
+}
+
 // flush writes the open stripe to storage and closes the session: a stripe's
 // storage changes only here (I1), in one order — every dirty data frame, then
 // all M parity frames — so an interrupted flush leaves parity that is merely
