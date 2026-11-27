@@ -1,12 +1,13 @@
 package enstore
 
 import (
+	"errors"
 	"fmt"
 )
 
-// This file is the block I/O layer of design §6, read half: framed reads,
-// stripe shard reads and recovery. writeBlock/flush arrive with the write
-// half; the exported ReadBlock/WriteBlock stay the legacy raw path.
+// This file is the block I/O layer of design §6: framed reads, stripe shard
+// reads, recovery and the stripe-session writes (writeBlock/flush). The
+// exported ReadBlock/WriteBlock stay the legacy raw path.
 
 // readShard returns a private copy of the verified body of a stored block.
 // A read error propagates as-is (wrapping os.ErrNotExist for a missing
@@ -82,14 +83,14 @@ func (ix *Index) readStripeShards(si int, reader BlockReader, fresh map[string]b
 }
 
 // blockIO is the per-operation block I/O of design §6. writer nil means
-// read-only: reads never write.
+// read-only: no write is attempted, and the write methods say so.
 type blockIO struct {
 	ix      *Index
 	reader  BlockReader
-	writer  BlockWriter // nil = read-only (set by the write half)
+	writer  BlockWriter // nil = read-only
 	crypter Crypter
 	fresh   map[string]bool // blocks created by this operation, not on storage yet
-	open    *openStripe     // the single open stripe (write half); nil on reads
+	open    *openStripe     // the single open stripe; nil when nothing is buffered
 	touched []int           // stripes whose flush was attempted, in order, no repeats
 }
 
@@ -117,8 +118,8 @@ func (b *blockIO) markFresh(name string) {
 }
 
 // touchedStripes returns the stripe indexes whose flush was attempted, in
-// order and without repeats; writes add them there in §6's write half, so
-// reads report none.
+// order and without repeats: flush records its stripe before its first write,
+// so a flush that failed midway is listed too, and reads report none.
 func (b *blockIO) touchedStripes() []int { return b.touched }
 
 // coder returns the erasure coder of a K+M geometry, cached per (K,M) on the
@@ -208,4 +209,189 @@ func (b *blockIO) readBlock(name string) (*Block, error) {
 		return nil, fmt.Errorf("%w: block %s of stripe %d: %v", ErrUnrecoverable, name, si, cerr)
 	}
 	return b.decrypt(name, shards[pos])
+}
+
+// errReadOnly is what the write methods return on a blockIO created without a
+// writer (design §7: GetFile is read-only).
+var errReadOnly = errors.New("enstore: block I/O is read-only")
+
+// writeBlock buffers blk for storage. For a block in a stripe nothing reaches
+// storage here (invariant I1): the encrypted body goes into the open stripe and
+// waits for flush.
+func (b *blockIO) writeBlock(blk *Block) error {
+	ix := b.ix
+	if b.writer == nil {
+		return errReadOnly
+	}
+	body, err := b.crypter.Encrypt(blk.Bytes)
+	if err != nil {
+		return err
+	}
+
+	if ix.format == formatLegacy {
+		return b.writer.Write(blk.Filename, body) // exactly the legacy WriteBlock
+	}
+
+	si, pos, inStripe := ix.stripeOf(blk.Filename)
+	if !inStripe {
+		// A block in no stripe — the ParityShards == 0 store, where no name is
+		// ever assigned a stripe — is framed and written straight through: no
+		// redundancy, and the open stripe (there is none) is untouched.
+		return b.writer.Write(blk.Filename, frame(MagicData, body))
+	}
+	st := &ix.stripes[si]
+
+	// The shard length is set by the stripe's first data write, and before the
+	// stripe is loaded so a new stripe's zero shards get the right length. A
+	// crypter whose output length is not a function of the input length cannot
+	// be striped (design Risks); AES is.
+	if st.ShardLen == 0 {
+		st.ShardLen = int64(len(body))
+	} else if int64(len(body)) != st.ShardLen {
+		return fmt.Errorf("enstore: block %s: encrypted length %d, stripe %d shard length %d",
+			blk.Filename, len(body), si, st.ShardLen)
+	}
+
+	if b.open == nil || b.open.si != si {
+		// One open stripe per blockIO: the previous one goes to storage first,
+		// even if this write then fails (design §6, recorded in touched).
+		if b.open != nil {
+			if err := b.flush(); err != nil {
+				return err
+			}
+		}
+		if err := b.loadStripe(si); err != nil {
+			return err
+		}
+	}
+	if pos >= len(b.open.shards) {
+		// Unreachable while assignStripe keeps pos < len(Data) <= K.
+		return fmt.Errorf("enstore: block %s at position %d of stripe %d has %d shards",
+			blk.Filename, pos, si, len(b.open.shards))
+	}
+	b.open.shards[pos] = body
+	b.open.dirty[pos] = true
+	return nil
+}
+
+// loadStripe reads stripe si into b.open, healing what storage has lost. The
+// shards are read here and never combined with stored bytes afterwards
+// (invariant I2), so recovery only ever sees pre-change data.
+func (b *blockIO) loadStripe(si int) error {
+	ix := b.ix
+	st := &ix.stripes[si]
+	shards, errs := ix.readStripeShards(si, b.reader, b.fresh)
+
+	// Only a damaged *data* position needs recovery: flush re-encodes parity
+	// anyway, so a missing parity shard is simply rewritten.
+	need := false
+	for i := 0; i < st.K && i < len(shards); i++ {
+		if shards[i] == nil {
+			need = true
+			break
+		}
+	}
+	if need {
+		coder, err := ix.coder(st.K, st.M)
+		if err != nil {
+			return err
+		}
+		if err := coder.Reconstruct(shards); err != nil {
+			// Nothing has been written: the stripe stays as storage has it.
+			return fmt.Errorf("%w: open stripe %d: %w", ErrUnrecoverable, si, err)
+		}
+	}
+
+	b.open = &openStripe{si: si, shards: shards, dirty: make([]bool, len(shards))}
+	// Positions storage lost are rewritten at flush, so a lost block is healed
+	// even if the caller never writes it.
+	for i := 0; i < st.K && i < len(st.Data) && i < len(errs); i++ {
+		if errs[i] != nil || shards[i] == nil {
+			b.open.dirty[i] = true
+		}
+	}
+	return nil
+}
+
+// flush writes the open stripe to storage and closes the session: a stripe's
+// storage changes only here (I1), in one order — every dirty data frame, then
+// all M parity frames — so an interrupted flush leaves parity that is merely
+// stale, never parity covering bytes the index does not list. flush reads
+// nothing. open is cleared even when a write fails.
+func (b *blockIO) flush() error {
+	if b.open == nil {
+		return nil
+	}
+	ix := b.ix
+	si := b.open.si
+	st := &ix.stripes[si]
+
+	// Recorded before the first write, so a flush that dies midway is listed
+	// for §7a's parity re-sync; a retried flush adds no second entry.
+	seen := false
+	for _, t := range b.touched {
+		if t == si {
+			seen = true
+			break
+		}
+	}
+	if !seen {
+		b.touched = append(b.touched, si)
+	}
+
+	// The data shards come from memory only: a position past the end of the
+	// stripe, and one never written, is a zero shard.
+	data := make([][]byte, st.K)
+	for i := range data {
+		if i < len(st.Data) && i < len(b.open.shards) && len(b.open.shards[i]) == int(st.ShardLen) {
+			data[i] = b.open.shards[i]
+		} else {
+			data[i] = make([]byte, int(st.ShardLen))
+		}
+	}
+
+	// Encode before writing, so a bad geometry or an inconsistent shard length
+	// costs no partial write.
+	coder, err := ix.coder(st.K, st.M)
+	if err != nil {
+		b.open = nil
+		return err
+	}
+	parity, err := coder.Encode(data)
+	if err != nil {
+		b.open = nil
+		return err
+	}
+
+	// Stop at the first failing write: a stopped flush is then exactly the
+	// crash-mid-flush state design Risks describes (new data, stale parity),
+	// which Repair can reason about. Pushing new parity over a data block that
+	// was not written is a mixture nothing can detect.
+	var last error
+	for i, name := range st.Data {
+		if i >= len(b.open.dirty) || !b.open.dirty[i] {
+			continue
+		}
+		if err := b.writer.Write(name, frame(MagicData, data[i])); err != nil {
+			last = fmt.Errorf("enstore: flush stripe %d data %d (%s): %w", si, i, name, err)
+			break
+		}
+	}
+	if last == nil {
+		for j := 0; j < st.M && j < len(st.Parity) && j < len(parity); j++ {
+			if err := b.writer.Write(st.Parity[j], frame(MagicParity, parity[j])); err != nil {
+				last = fmt.Errorf("enstore: flush stripe %d parity %d (%s): %w", si, j, st.Parity[j], err)
+				break
+			}
+		}
+	}
+
+	// The stripe is storage's business now, including the fresh names no write
+	// ever filled: their position is a zero shard that parity covers, and
+	// readBlock recovers it.
+	for _, name := range st.Data {
+		delete(b.fresh, name)
+	}
+	b.open = nil
+	return last
 }
