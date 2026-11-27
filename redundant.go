@@ -7,7 +7,9 @@ import (
 
 // This file is the block I/O layer of design §6: framed reads, stripe shard
 // reads, recovery and the stripe-session writes (writeBlock/flush). The
-// exported ReadBlock/WriteBlock stay the legacy raw path.
+// exported WriteBlock stays the legacy raw write path; the exported ReadBlock
+// also accepts framed blocks, so it keeps working on stores written here
+// (design §7).
 
 // readShard returns a private copy of the verified body of a stored block.
 // A read error propagates as-is (wrapping os.ErrNotExist for a missing

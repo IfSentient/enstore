@@ -319,12 +319,25 @@ func (ix *Index) GetFile(filename string, destination io.Writer, reader BlockRea
 		return errors.New("file does not exist in the index")
 	}
 
+	// Read-only blockIO: a block healed from its stripe stays in memory, and
+	// nothing is ever written back here.
+	bio := ix.newBlockIO(reader, nil, crypter)
+
+	// Locations on the same block are consecutive, so one carried block
+	// reads each distinct block exactly once.
+	var cur *Block
+	curName := ""
 	for _, loc := range fileMeta.Blocks {
-		block, err := ReadBlock(loc.Block, crypter, reader)
-		if err != nil {
+		if loc.Block != curName {
+			block, err := bio.readBlock(loc.Block)
+			if err != nil {
+				return err
+			}
+			cur, curName = block, loc.Block
+		}
+		if _, err := destination.Write(cur.Bytes[loc.StartByte:loc.EndByte]); err != nil {
 			return err
 		}
-		destination.Write(block.Bytes[loc.StartByte:loc.EndByte])
 	}
 
 	return nil
@@ -332,6 +345,16 @@ func (ix *Index) GetFile(filename string, destination io.Writer, reader BlockRea
 
 // AddFile will add a file to the index and write it to any blocks with space, creating new blocks as necessary
 func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, crypter Crypter) error {
+	// A stripe geometry that cannot be encoded must fail before the index
+	// changes or anything is written.
+	if ix.format == formatRedundant && ix.config.ParityShards > 0 {
+		if _, err := ix.coder(ix.config.dataShards(), ix.config.ParityShards); err != nil {
+			return err
+		}
+	}
+
+	bio := ix.newBlockIO(reader, writer, crypter)
+
 	blockLocations := make([]BlockLocation, 0)
 	newBlocks := make(map[string]bool, 0)
 	fileSize := file.Size()
@@ -343,6 +366,7 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 		block, _ = ix.nextBlock("")
 		ix.startBlock = block.Filename
 		newBlocks[block.Filename] = true
+		bio.markFresh(block.Filename)
 	} else {
 		b := ix.blocks[ix.startBlock]
 		block = &b
@@ -358,20 +382,32 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 			block, isNew = ix.nextBlock(block.Filename)
 			if isNew {
 				newBlocks[block.Filename] = true
+				bio.markFresh(block.Filename)
 			}
 		}
 	}
 
+	// Locations on one block are consecutive, so each distinct block is read
+	// once, patched with all of its ranges, and staged once (design §7).
+	var cur *Block
+	curName := ""
 	for _, loc := range blockLocations {
-		var block *Block
-		var err error
-		if newBlocks[loc.Block] {
-			block, err = NewBlock(loc.Block, ix.blocks[loc.Block].Size)
-		} else {
-			block, err = ReadBlock(loc.Block, crypter, reader)
-		}
-		if err != nil {
-			return err
+		if loc.Block != curName {
+			if cur != nil {
+				if err := bio.writeBlock(cur); err != nil {
+					return err
+				}
+			}
+			var err error
+			if newBlocks[loc.Block] {
+				cur, err = NewBlock(loc.Block, ix.blocks[loc.Block].Size)
+			} else {
+				cur, err = bio.readBlock(loc.Block)
+			}
+			if err != nil {
+				return err
+			}
+			curName = loc.Block
 		}
 
 		buf := make([]byte, loc.EndByte-loc.StartByte)
@@ -382,15 +418,42 @@ func (ix *Index) AddFile(file File, reader BlockReader, writer BlockWriter, cryp
 		if n != len(buf) {
 			return fmt.Errorf("expected to read %d bytes from file, only read %d bytes", len(buf), n)
 		}
-		_, err = block.Update(int(loc.StartByte), buf)
-		if err != nil {
+		if _, err = cur.Update(int(loc.StartByte), buf); err != nil {
 			return err
 		}
+	}
+	if cur != nil {
+		if err := bio.writeBlock(cur); err != nil {
+			return err
+		}
+	}
 
-		err = WriteBlock(block, crypter, writer)
+	// A new block no location was written to — the one a zero-size file
+	// creates — still has to reach storage so parity covers it.
+	for name := range newBlocks {
+		used := false
+		for _, loc := range blockLocations {
+			if loc.Block == name {
+				used = true
+				break
+			}
+		}
+		if used {
+			continue
+		}
+		block, err := NewBlock(name, ix.blocks[name].Size)
 		if err != nil {
 			return err
 		}
+		if err := bio.writeBlock(block); err != nil {
+			return err
+		}
+	}
+
+	// The stripe's data and parity go to storage before the index lists the
+	// file (design I3: errors return without a flush).
+	if err := bio.flush(); err != nil {
+		return err
 	}
 
 	ix.files = append(ix.files, FileMetadata{
@@ -490,10 +553,13 @@ func (ix *Index) DeleteFile(filename string, reader BlockReader, writer BlockWri
 
 	var block *Block
 	var err error
-	// A zero-size file has no locations, so there is nothing to read or zero.
+	// A zero-size file has no locations, so there is nothing to read or zero:
+	// no block I/O at all, and no stripe to flush.
 	zeroBlocks := zeroOut && len(fileMeta.Blocks) > 0
+	var bio *blockIO
 	if zeroBlocks {
-		block, err = ReadBlock(fileMeta.Blocks[0].Block, crypter, reader)
+		bio = ix.newBlockIO(reader, writer, crypter)
+		block, err = bio.readBlock(fileMeta.Blocks[0].Block)
 		if err != nil {
 			return err
 		}
@@ -501,11 +567,11 @@ func (ix *Index) DeleteFile(filename string, reader BlockReader, writer BlockWri
 	for _, allocation := range fileMeta.Blocks {
 		if zeroBlocks {
 			if block.Filename != allocation.Block {
-				err = WriteBlock(block, crypter, writer)
+				err = bio.writeBlock(block)
 				if err != nil {
 					return err
 				}
-				block, err = ReadBlock(allocation.Block, crypter, reader)
+				block, err = bio.readBlock(allocation.Block)
 				if err != nil {
 					return err
 				}
@@ -524,8 +590,12 @@ func (ix *Index) DeleteFile(filename string, reader BlockReader, writer BlockWri
 		}
 	}
 	if zeroBlocks {
-		err = WriteBlock(block, crypter, writer)
+		err = bio.writeBlock(block)
 		if err != nil {
+			return err
+		}
+		// Zeroed data and its parity reach storage together.
+		if err := bio.flush(); err != nil {
 			return err
 		}
 	}
