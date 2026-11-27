@@ -612,3 +612,345 @@ func TestRunEmptyStoreDir(t *testing.T) {
 		t.Fatalf("absent dir: code %d stdout %q want %q stderr %q", code, stdout, "Files:\n", stderr)
 	}
 }
+
+// testData makes n bytes whose value varies with position, so a flipped byte
+// or a mis-reconstructed block changes the file.
+func testData(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(i*7 + i/13)
+	}
+	return b
+}
+
+// addOneFile adds a single 600-byte file, which fits in exactly K=3 data
+// blocks, so the store ends up with one stripe of 3 data + 1 parity: four
+// block files, any of them in the same stripe. That is what lets these tests
+// treat "any one block file" as recoverable and "any two" as not, without
+// being able to read the index.
+// It returns the bytes and the stored name (exactly what -add-file was given).
+func addOneFile(t *testing.T, configPath string) (data []byte, name string) {
+	t.Helper()
+	data = testData(600)
+	src := writeFile(t, filepath.Join(t.TempDir(), "src"), "data.bin", data)
+	if code, stdout, stderr := runCLI(t, "-config", configPath, "-add-file", src); code != 0 || stdout != "" {
+		t.Fatalf("add: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	return data, src
+}
+
+// reportHasDamage reports whether a -verify/-repair report names any damage;
+// the summary line mentions "damaged" even for a clean store, so look at the
+// per-item lines only.
+func reportHasDamage(stdout string) bool {
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.HasPrefix(line, "damaged ") || strings.HasPrefix(line, "unrecoverable ") ||
+			strings.HasPrefix(line, "stale parity") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFlagsMutuallyExclusive(t *testing.T) {
+	storeDir, configPath, _ := newStore(t, testKey)
+	src := writeFile(t, filepath.Join(t.TempDir(), "src"), "a", []byte("hi"))
+
+	pairs := [][]string{
+		{"-verify", "-repair"},
+		{"-repair", "-upgrade"},
+		{"-verify", "-upgrade"},
+		{"-verify", "-delete-file", src},
+		{"-add-file", src, "-get-file", src},
+		{"-get-file", src, "-delete-file", src},
+	}
+	for _, action := range pairs {
+		args := append([]string{"-config", configPath}, action...)
+		code, stdout, stderr := runCLI(t, args...)
+		if code != 1 || stdout != "" || !strings.Contains(stderr, "action") {
+			t.Fatalf("%v: code %d stdout %q stderr %q", action, code, stdout, stderr)
+		}
+	}
+
+	// The refusal happens before the store is touched.
+	if got := blockFiles(t, storeDir); len(got) != 0 {
+		t.Fatalf("store written to: %v", got)
+	}
+	if got := indexCopyPaths(t, storeDir); len(got) != 0 {
+		t.Fatalf("store written to: %v", got)
+	}
+}
+
+func TestFlagsVerifyClean(t *testing.T) {
+	_, configPath, _ := newStore(t, testKey)
+
+	// Empty store: nothing to damage.
+	if code, stdout, stderr := runCLI(t, "-config", configPath, "-verify"); code != 0 || reportHasDamage(stdout) || stderr != "" {
+		t.Fatalf("empty: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+
+	addOneFile(t, configPath)
+	code, stdout, stderr := runCLI(t, "-config", configPath, "-verify")
+	if code != 0 || stderr != "" {
+		t.Fatalf("clean store: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	if reportHasDamage(stdout) || !strings.Contains(stdout, "store OK") {
+		t.Fatalf("report %q, want a clean summary", stdout)
+	}
+}
+
+func TestFlagsBlockLoss(t *testing.T) {
+	storeDir, configPath, _ := newStore(t, testKey)
+	data, name := addOneFile(t, configPath)
+
+	blocks := blockFiles(t, storeDir)
+	if len(blocks) != 4 {
+		t.Fatalf("block files: got %d (%v), want 4 (one stripe of 3 data + 1 parity)", len(blocks), blocks)
+	}
+
+	for _, victim := range blocks {
+		t.Run(victim[:8], func(t *testing.T) {
+			if err := os.Remove(filepath.Join(storeDir, victim)); err != nil {
+				t.Fatal(err)
+			}
+
+			// Reads recover the lost block from parity.
+			outPath := filepath.Join(t.TempDir(), "out")
+			if code, stdout, stderr := runCLI(t, "-config", configPath, "-get-file", name, "-o", outPath); code != 0 || stdout != "" {
+				t.Fatalf("get: code %d stdout %q stderr %q", code, stdout, stderr)
+			}
+			if got, err := os.ReadFile(outPath); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("recovered file wrong (%v)", err)
+			}
+
+			// Verify names the missing block and fails.
+			code, stdout, stderr := runCLI(t, "-config", configPath, "-verify")
+			if code != 1 || !reportHasDamage(stdout) || !strings.Contains(stdout, victim) || stderr != "" {
+				t.Fatalf("verify: code %d stdout %q stderr %q", code, stdout, stderr)
+			}
+
+			// Repair rebuilds it byte-identically.
+			code, stdout, stderr = runCLI(t, "-config", configPath, "-repair")
+			if code != 0 || !strings.Contains(stdout, "rebuilt "+victim) || stderr != "" {
+				t.Fatalf("repair: code %d stdout %q stderr %q", code, stdout, stderr)
+			}
+			if got := blockFiles(t, storeDir); len(got) != 4 {
+				t.Fatalf("after repair: %v", got)
+			}
+
+			code, stdout, stderr = runCLI(t, "-config", configPath, "-verify")
+			if code != 0 || reportHasDamage(stdout) || stderr != "" {
+				t.Fatalf("re-verify: code %d stdout %q stderr %q", code, stdout, stderr)
+			}
+
+			outPath = filepath.Join(t.TempDir(), "out")
+			if code, _, stderr := runCLI(t, "-config", configPath, "-get-file", name, "-o", outPath); code != 0 {
+				t.Fatalf("re-get: code %d stderr %q", code, stderr)
+			}
+			if got, err := os.ReadFile(outPath); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("file wrong after repair (%v)", err)
+			}
+		})
+	}
+}
+
+func TestFlagsBlockCorrupt(t *testing.T) {
+	storeDir, configPath, _ := newStore(t, testKey)
+	data, name := addOneFile(t, configPath)
+
+	blocks := blockFiles(t, storeDir)
+	if len(blocks) != 4 {
+		t.Fatalf("block files: got %d (%v), want 4", len(blocks), blocks)
+	}
+	victim := blocks[0]
+	path := filepath.Join(storeDir, victim)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 20 {
+		t.Fatalf("block file too short: %d bytes", len(raw))
+	}
+	raw[len(raw)/2] ^= 0xff // one flipped byte inside the frame body
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The frame's checksum catches it: verify fails naming the block.
+	code, stdout, stderr := runCLI(t, "-config", configPath, "-verify")
+	if code != 1 || !reportHasDamage(stdout) || !strings.Contains(stdout, victim) || stderr != "" {
+		t.Fatalf("verify: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCLI(t, "-config", configPath, "-repair")
+	if code != 0 || !strings.Contains(stdout, "rebuilt "+victim) || stderr != "" {
+		t.Fatalf("repair: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+
+	if code, stdout, stderr := runCLI(t, "-config", configPath, "-verify"); code != 0 || reportHasDamage(stdout) || stderr != "" {
+		t.Fatalf("re-verify: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+
+	outPath := filepath.Join(t.TempDir(), "out")
+	if code, _, stderr := runCLI(t, "-config", configPath, "-get-file", name, "-o", outPath); code != 0 {
+		t.Fatalf("get: code %d stderr %q", code, stderr)
+	}
+	if got, err := os.ReadFile(outPath); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("file wrong after repair (%v)", err)
+	}
+}
+
+func TestFlagsIndexCopy(t *testing.T) {
+	// A missing copy and a corrupt one are the same damage to Verify.
+	cases := map[string]func(t *testing.T, path string){
+		"deleted": func(t *testing.T, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"corrupted": func(t *testing.T, path string) {
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw[len(raw)/2] ^= 0xff
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for caseName, damage := range cases {
+		t.Run(caseName, func(t *testing.T) {
+			storeDir, configPath, _ := newStore(t, testKey)
+			data, fileName := addOneFile(t, configPath)
+
+			victim := filepath.Join(storeDir, "index.1")
+			if caseName == "corrupted" {
+				victim = filepath.Join(storeDir, "index.2")
+			}
+			damage(t, victim)
+
+			// A copy is damage like any block: verify fails and names it.
+			code, stdout, stderr := runCLI(t, "-config", configPath, "-verify")
+			if code != 1 || !strings.Contains(stdout, "damaged index") || !strings.Contains(stdout, "index.") || stderr != "" {
+				t.Fatalf("verify: code %d stdout %q stderr %q", code, stdout, stderr)
+			}
+
+			code, stdout, stderr = runCLI(t, "-config", configPath, "-repair")
+			if code != 0 || !strings.Contains(stdout, "rebuilt index.") || stderr != "" {
+				t.Fatalf("repair: code %d stdout %q stderr %q", code, stdout, stderr)
+			}
+			raw, err := os.ReadFile(victim)
+			if err != nil {
+				t.Fatalf("copy not restored: %v", err)
+			}
+			if len(raw) == 0 {
+				t.Fatal("restored copy is empty")
+			}
+
+			if code, stdout, stderr := runCLI(t, "-config", configPath, "-verify"); code != 0 || reportHasDamage(stdout) || stderr != "" {
+				t.Fatalf("re-verify: code %d stdout %q stderr %q", code, stdout, stderr)
+			}
+
+			// The store still reads after the copy round trip.
+			outPath := filepath.Join(t.TempDir(), "out")
+			if code, _, stderr := runCLI(t, "-config", configPath, "-get-file", fileName, "-o", outPath); code != 0 {
+				t.Fatalf("get: code %d stderr %q", code, stderr)
+			}
+			if got, err := os.ReadFile(outPath); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("file wrong (%v)", err)
+			}
+		})
+	}
+}
+
+func TestFlagsTwoBlocksLost(t *testing.T) {
+	storeDir, configPath, _ := newStore(t, testKey)
+	_, name := addOneFile(t, configPath)
+
+	blocks := blockFiles(t, storeDir)
+	if len(blocks) != 4 {
+		t.Fatalf("block files: got %d (%v), want 4", len(blocks), blocks)
+	}
+	// Any two of the four are in the same stripe, past its 1 parity shard.
+	for _, victim := range blocks[:2] {
+		if err := os.Remove(filepath.Join(storeDir, victim)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	code, stdout, stderr := runCLI(t, "-config", configPath, "-repair")
+	if code != 1 || !strings.Contains(stdout, "unrecoverable") || !strings.Contains(stdout, "affected file") {
+		t.Fatalf("repair: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+
+	outPath := filepath.Join(t.TempDir(), "out")
+	if code, stdout, stderr := runCLI(t, "-config", configPath, "-get-file", name, "-o", outPath); code != 1 || stdout != "" || stderr == "" {
+		t.Fatalf("get: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+}
+
+func TestFlagsLegacyUpgrade(t *testing.T) {
+	root := t.TempDir()
+	storeDir := filepath.Join(root, "store")
+	if err := os.MkdirAll(storeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	data := testData(600) // 3 legacy blocks, one stripe after the upgrade
+	writeLegacyStore(t, storeDir, testKey, map[string][]byte{"f": data})
+	configPath := writeConfig(t, storeDir, writeKeyFile(t, filepath.Join(root, "keys"), testKey))
+
+	// A legacy store verifies clean: its blocks are unprotected advice and a
+	// legacy index is advice too, neither is damage.
+	if got := blockFiles(t, storeDir); len(got) != 3 {
+		t.Fatalf("legacy block files: %v", got)
+	}
+	code, stdout, stderr := runCLI(t, "-config", configPath, "-verify")
+	if code != 0 || reportHasDamage(stdout) || stderr != "" {
+		t.Fatalf("verify legacy: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runCLI(t, "-config", configPath, "-upgrade")
+	if code != 0 || stderr != "" {
+		t.Fatalf("upgrade: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	if got := blockFiles(t, storeDir); len(got) != 4 {
+		t.Fatalf("after upgrade: %d block files (%v), want 3 data + 1 parity", len(got), got)
+	}
+	for _, name := range []string{"index", "index.1", "index.2"} {
+		if _, err := os.Stat(filepath.Join(storeDir, name)); err != nil {
+			t.Fatalf("index copy %s after upgrade: %v", name, err)
+		}
+	}
+
+	if code, stdout, stderr := runCLI(t, "-config", configPath, "-verify"); code != 0 || reportHasDamage(stdout) || stderr != "" {
+		t.Fatalf("verify upgraded: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+
+	outPath := filepath.Join(t.TempDir(), "out")
+	if code, _, stderr := runCLI(t, "-config", configPath, "-get-file", "f", "-o", outPath); code != 0 {
+		t.Fatalf("get: code %d stderr %q", code, stderr)
+	}
+	if got, err := os.ReadFile(outPath); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("upgraded file wrong (%v)", err)
+	}
+
+	// Block redundancy is live: a lost block now rebuilds.
+	blocks := blockFiles(t, storeDir)
+	if err := os.Remove(filepath.Join(storeDir, blocks[0])); err != nil {
+		t.Fatal(err)
+	}
+	outPath = filepath.Join(t.TempDir(), "out")
+	if code, _, stderr := runCLI(t, "-config", configPath, "-get-file", "f", "-o", outPath); code != 0 {
+		t.Fatalf("get after loss: code %d stderr %q", code, stderr)
+	}
+	if got, err := os.ReadFile(outPath); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("recovered file wrong (%v)", err)
+	}
+	if code, stdout, stderr := runCLI(t, "-config", configPath, "-repair"); code != 0 || !strings.Contains(stdout, "rebuilt "+blocks[0]) || stderr != "" {
+		t.Fatalf("repair: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	if code, stdout, stderr := runCLI(t, "-config", configPath, "-verify"); code != 0 || reportHasDamage(stdout) || stderr != "" {
+		t.Fatalf("final verify: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+}

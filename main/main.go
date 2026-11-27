@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -58,6 +59,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	delFileArg := fs.String("delete-file", "", "filemame to delete")
 	configFileArg := fs.String("config", "", "config file path")
 	outputArg := fs.String("o", "", "output file")
+	verifyArg := fs.Bool("verify", false, "check the store for damage (exit 1 if any)")
+	repairArg := fs.Bool("repair", false, "check the store and rebuild what the redundancy can restore")
+	upgradeArg := fs.Bool("upgrade", false, "convert a legacy store to the redundant format")
 	if err := fs.Parse(args); err != nil {
 		return 1 // its usage text is already on stderr
 	}
@@ -66,6 +70,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fail := func(err error) int {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+
+	// Exactly one action, checked before anything is read: two actions at once
+	// is a mistake, not something to silently resolve by flag order.
+	actions := 0
+	for _, set := range []bool{
+		*addFileArg != "", *getFileArg != "", *delFileArg != "",
+		*verifyArg, *repairArg, *upgradeArg,
+	} {
+		if set {
+			actions++
+		}
+	}
+	if actions > 1 {
+		return fail(fmt.Errorf("enstore: only one action flag may be given at a time"))
 	}
 
 	var cfg *enstore.Config
@@ -133,6 +152,43 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return fail(err)
 	}
 
+	// -upgrade converts a legacy store in place; like add and delete, the new
+	// index is only real once Save has run.
+	if *upgradeArg {
+		if err := index.Upgrade(&blockInterfacer, &blockInterfacer); err != nil {
+			return fail(err)
+		}
+		return saveIndex(index, &blockInterfacer, crypter, stderr, fail)
+	}
+
+	// Verify and Repair need no key themselves, but the index still had to be
+	// loaded to know what to check.
+	if *verifyArg {
+		rep, err := index.Verify(&blockInterfacer)
+		if err != nil {
+			return fail(err)
+		}
+		printReport(stdout, rep)
+		// Advice (Unprotected, IndexLegacy) never fails the check; damage does.
+		if rep.Damage() {
+			return 1
+		}
+		return 0
+	}
+
+	if *repairArg {
+		rep, err := index.Repair(&blockInterfacer, &blockInterfacer)
+		if err != nil {
+			return fail(err)
+		}
+		printReport(stdout, rep)
+		// Success means everything was fixable, whether or not damage was found.
+		if len(rep.Unrecoverable) > 0 {
+			return 1
+		}
+		return 0
+	}
+
 	if *addFileArg != "" {
 		finfo, err := os.Stat(*addFileArg)
 		if err != nil {
@@ -148,10 +204,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return fail(err)
 		}
 		// Nothing counts as stored until the index is on storage.
-		if err := index.Save(&blockInterfacer, crypter); err != nil {
-			return fail(err)
-		}
-		return 0
+		return saveIndex(index, &blockInterfacer, crypter, stderr, fail)
 	}
 
 	if *getFileArg != "" {
@@ -184,10 +237,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		if err := index.DeleteFile(*delFileArg, &blockInterfacer, &blockInterfacer, crypter, true); err != nil {
 			return fail(err)
 		}
-		if err := index.Save(&blockInterfacer, crypter); err != nil {
-			return fail(err)
-		}
-		return 0
+		return saveIndex(index, &blockInterfacer, crypter, stderr, fail)
 	}
 
 	fmt.Fprintln(stdout, "Files:")
@@ -200,6 +250,47 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	return 0
+}
+
+// saveIndex saves the index after an action that changed the store. A save
+// that reached at least one copy (ErrIndexDegraded) is a warning, not a
+// failure: the new index is on storage, only with fewer copies than asked for.
+func saveIndex(index *enstore.Index, w enstore.BlockWriter, crypter enstore.Crypter, stderr io.Writer, fail func(error) int) int {
+	if err := index.Save(w, crypter); err != nil {
+		if errors.Is(err, enstore.ErrIndexDegraded) {
+			fmt.Fprintf(stderr, "warning: %v\n", err)
+			fmt.Fprintln(stderr, "index saved with fewer copies than configured; restore disk space or check the store")
+			return 0
+		}
+		return fail(err)
+	}
+	return 0
+}
+
+// printReport writes a Verify or Repair report to w: one plain line per item
+// found (or rebuilt, for -repair), then a summary.
+func printReport(w io.Writer, rep *enstore.Report) {
+	for _, d := range rep.Damaged {
+		fmt.Fprintf(w, "damaged %s %s: %v\n", d.Kind, d.Name, d.Err)
+	}
+	for _, si := range rep.StaleParity {
+		fmt.Fprintf(w, "stale parity in stripe %d\n", si)
+	}
+	for _, name := range rep.Unrecoverable {
+		fmt.Fprintf(w, "unrecoverable %s\n", name)
+	}
+	for _, name := range rep.AffectedFiles {
+		fmt.Fprintf(w, "affected file %s\n", name)
+	}
+	for _, name := range rep.Rebuilt {
+		fmt.Fprintf(w, "rebuilt %s\n", name)
+	}
+	verdict := "OK"
+	if rep.Damage() {
+		verdict = "DAMAGED"
+	}
+	fmt.Fprintf(w, "verified %d block(s), %d damaged, %d unrecoverable, %d rebuilt: store %s\n",
+		rep.BlocksChecked, len(rep.Damaged), len(rep.Unrecoverable), len(rep.Rebuilt), verdict)
 }
 
 // guardOrphanStore returns 1, after printing on stderr, when the store holds
