@@ -49,6 +49,18 @@ func ReadBlock(blockName string, crypter Crypter, reader BlockReader) (*Block, e
 	if err != nil {
 		return nil, err
 	}
+	// A block written by blockIO is framed; anything else is legacy raw
+	// ciphertext (a legacy block starts with a random IV, so it cannot
+	// realistically collide with the magic).
+	if hasMagic(raw, MagicData) {
+		body, err := unframe(MagicData, raw)
+		if err != nil {
+			return nil, err
+		}
+		// Decrypt may work in place (crypt.go) and raw may be the reader's
+		// own buffer, so decrypt a copy of the frame body.
+		raw = append([]byte(nil), body...)
+	}
 	block, err := crypter.Decrypt(raw)
 	if err != nil {
 		return nil, err
@@ -56,6 +68,9 @@ func ReadBlock(blockName string, crypter Crypter, reader BlockReader) (*Block, e
 	return &Block{blockName, block}, nil
 }
 
+// WriteBlock is the legacy raw write path: it stores ciphertext with no
+// frame. Blocks written by blockIO are framed and read back by ReadBlock or
+// blockIO.readBlock.
 func WriteBlock(block *Block, crypter Crypter, writer BlockWriter) error {
 	encrypted, err := crypter.Encrypt(block.Bytes)
 	if err != nil {
